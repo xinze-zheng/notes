@@ -3,6 +3,7 @@ import {
   GitHubConflictError,
   base64ToUtf8,
   listMarkdownFiles,
+  listRepoWorkspace,
   putBinaryFile,
   putTextFile,
   utf8ToBase64
@@ -49,6 +50,33 @@ describe('GitHub REST API client', () => {
     );
     const empty = await listMarkdownFiles(baseConfig, 'pat_token');
     expect(empty).toEqual([]);
+  });
+
+  it('discovers .gitkeep empty folders while excluding assetsDir', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          tree: [
+            { path: 'README.md', type: 'blob', sha: '1', size: 10 },
+            { path: 'inbox/.gitkeep', type: 'blob', sha: '2', size: 0 },
+            { path: 'papers/ml/.gitkeep', type: 'blob', sha: '3', size: 0 },
+            { path: 'assets/.gitkeep', type: 'blob', sha: '4', size: 0 },
+            { path: 'assets/2026-12-05/.gitkeep', type: 'blob', sha: '5', size: 0 }
+          ]
+        }),
+        { status: 200 }
+      )
+    );
+
+    const listing = await listRepoWorkspace(
+      { owner: 'xinze-zheng', repo: 'my-private-notes', branch: 'main', notesRoot: '', assetsDir: 'assets' },
+      'pat_token'
+    );
+    expect(listing.files.map((f) => f.path)).toEqual(['README.md']);
+    expect(listing.folders).toEqual([
+      { path: 'inbox', gitkeepSha: '2' },
+      { path: 'papers/ml', gitkeepSha: '3' }
+    ]);
   });
 
   it('raises GitHubConflictError when pushing with a stale SHA', async () => {

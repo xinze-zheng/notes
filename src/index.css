@@ -329,6 +329,46 @@ select {
   padding: 4px 10px 8px;
 }
 
+.create-box {
+  margin: 2px 8px 6px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.create-box-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px 0 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.create-box .new-note-form {
+  padding: 5px 8px 8px;
+}
+
+.root-drop-zone {
+  margin: 0 10px 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1.5px dashed var(--border-strong);
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.root-drop-zone.drop-target {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .new-note-form input {
   flex: 1;
   min-width: 0;
@@ -411,16 +451,42 @@ select {
   color: var(--text-secondary);
 }
 
-.tree-folder {
-  border: none;
-  background: transparent;
-  gap: 5px;
-  cursor: pointer;
-  text-align: left;
-  padding-right: 8px;
+.tree-folder-row {
+  padding-right: 4px;
+  border: 1px solid transparent;
 }
 
-.tree-folder:hover,
+.tree-folder-row.drop-target {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tree-folder-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 5px 4px 5px 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.folder-count {
+  margin-left: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: var(--bg-hover);
+  flex-shrink: 0;
+}
+
+.tree-folder-row:hover,
 .tree-file:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
@@ -428,6 +494,10 @@ select {
 
 .tree-file {
   padding-right: 4px;
+}
+
+.tree-file.dragging {
+  opacity: 0.45;
 }
 
 .tree-file.active {
@@ -476,15 +546,44 @@ select {
   color: var(--text-muted);
 }
 
-.tree-file-actions {
+.tree-row-actions {
   display: none;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 
-.tree-file:hover .tree-file-actions,
-.tree-file.active .tree-file-actions {
+.tree-folder-row:hover .tree-row-actions,
+.tree-file:hover .tree-row-actions,
+.tree-file.active .tree-row-actions {
   display: inline-flex;
+}
+
+.tree-folder-row:hover .folder-count {
+  display: none;
+}
+
+.tree-empty-folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 3px;
+  padding-bottom: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.tree-inline-add {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.tree-inline-add:hover {
+  text-decoration: underline;
 }
 
 .icon-btn-xs {

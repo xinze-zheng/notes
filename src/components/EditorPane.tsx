@@ -57,6 +57,7 @@ interface EditorPaneProps {
   onChange: (nextValue: string) => void;
   onSaveRequest: () => void;
   onNewNoteRequest: (requestedPath?: string) => void;
+  onCreateFolderRequest: (requestedPath?: string) => void;
   onPasteImages: (files: File[]) => void;
   onVimStatusChange: (status: VimStatus) => void;
   onCursorChange: (pos: CursorPos) => void;
@@ -230,6 +231,7 @@ function createEditorTheme(isDark: boolean, fontSize: number): Extension {
 // Keep latest Ex command handlers wired across React renders
 let activeSaveHandler: (() => void) | null = null;
 let activeNewNoteHandler: ((path?: string) => void) | null = null;
+let activeMkdirHandler: ((path?: string) => void) | null = null;
 let exCommandsRegistered = false;
 
 function ensureVimExCommandsRegistered(): void {
@@ -248,6 +250,11 @@ function ensureVimExCommandsRegistered(): void {
     const arg = params?.args?.[0];
     activeNewNoteHandler?.(arg);
   });
+
+  Vim.defineEx('mkdir', 'mkdir', (_cm, params) => {
+    const arg = params?.args?.[0];
+    activeMkdirHandler?.(arg);
+  });
 }
 
 export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function EditorPane(
@@ -259,6 +266,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
     onChange,
     onSaveRequest,
     onNewNoteRequest,
+    onCreateFolderRequest,
     onPasteImages,
     onVimStatusChange,
     onCursorChange,
@@ -282,6 +290,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
     onChange,
     onSaveRequest,
     onNewNoteRequest,
+    onCreateFolderRequest,
     onPasteImages,
     onVimStatusChange,
     onCursorChange,
@@ -291,6 +300,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
     onChange,
     onSaveRequest,
     onNewNoteRequest,
+    onCreateFolderRequest,
     onPasteImages,
     onVimStatusChange,
     onCursorChange,
@@ -407,6 +417,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
   useEffect(() => {
     activeSaveHandler = () => callbacksRef.current.onSaveRequest();
     activeNewNoteHandler = (p?: string) => callbacksRef.current.onNewNoteRequest(p);
+    activeMkdirHandler = (p?: string) => callbacksRef.current.onCreateFolderRequest(p);
   }, []);
 
   // Configure jk -> <Esc> mapping dynamically

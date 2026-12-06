@@ -35,6 +35,16 @@ export interface RemoteFileEntry {
   size: number;
 }
 
+export interface RemoteFolderEntry {
+  path: string;
+  gitkeepSha: string | null;
+}
+
+export interface RemoteWorkspaceListing {
+  files: RemoteFileEntry[];
+  folders: RemoteFolderEntry[];
+}
+
 export function utf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text);
   return bytesToBase64(bytes);
@@ -132,13 +142,15 @@ export async function verifyRepoAccess(
 }
 
 /**
- * Lists all Markdown files in the configured repository & branch in a single Git Trees call.
- * Gracefully returns an empty list if the repository has no commits yet.
+ * Lists Markdown files and explicit .gitkeep folders in a single Git Trees call.
+ * Gracefully returns empty lists if the repository has no commits yet.
  */
-export async function listMarkdownFiles(
-  config: Pick<GitHubConfig, 'owner' | 'repo' | 'branch' | 'notesRoot'>,
+export async function listRepoWorkspace(
+  config: Pick<GitHubConfig, 'owner' | 'repo' | 'branch' | 'notesRoot'> & {
+    assetsDir?: string;
+  },
   token: string
-): Promise<RemoteFileEntry[]> {
+): Promise<RemoteWorkspaceListing> {
   const owner = encodeURIComponent(config.owner.trim());
   const repo = encodeURIComponent(config.repo.trim());
   const branch = encodeURIComponent(config.branch.trim() || 'main');
@@ -150,19 +162,36 @@ export async function listMarkdownFiles(
 
     const rootPrefix = normalizeFolderPrefix(config.notesRoot);
     const prefixWithSlash = rootPrefix ? rootPrefix + '/' : '';
+    const assetsPrefix = normalizeFolderPrefix(config.assetsDir ?? 'assets');
 
-    return (data.tree || [])
-      .filter((item) => {
-        if (item.type !== 'blob') return false;
-        if (!/\.(md|markdown)$/i.test(item.path)) return false;
-        if (prefixWithSlash && !item.path.startsWith(prefixWithSlash)) return false;
-        return true;
-      })
-      .map((item) => ({
-        path: item.path,
-        sha: item.sha,
-        size: item.size ?? 0
-      }));
+    const files: RemoteFileEntry[] = [];
+    const folders: RemoteFolderEntry[] = [];
+
+    for (const item of data.tree || []) {
+      if (item.type !== 'blob') continue;
+      if (prefixWithSlash && !item.path.startsWith(prefixWithSlash)) continue;
+
+      if (/\.(md|markdown)$/i.test(item.path)) {
+        files.push({
+          path: item.path,
+          sha: item.sha,
+          size: item.size ?? 0
+        });
+      } else if (item.path.endsWith('/.gitkeep')) {
+        const folderPath = item.path.slice(0, -'/.gitkeep'.length);
+        if (
+          assetsPrefix &&
+          (folderPath === assetsPrefix || folderPath.startsWith(assetsPrefix + '/'))
+        ) {
+          continue;
+        }
+        if (folderPath) {
+          folders.push({ path: folderPath, gitkeepSha: item.sha });
+        }
+      }
+    }
+
+    return { files, folders };
   } catch (err) {
     // Brand-new empty GitHub repositories return 409 ("Git Repository is empty.") or 404 for branch
     if (
@@ -171,10 +200,37 @@ export async function listMarkdownFiles(
         err.status === 404 ||
         /empty/i.test(err.message))
     ) {
-      return [];
+      return { files: [], folders: [] };
     }
     throw err;
   }
+}
+
+export async function listMarkdownFiles(
+  config: Pick<GitHubConfig, 'owner' | 'repo' | 'branch' | 'notesRoot'>,
+  token: string
+): Promise<RemoteFileEntry[]> {
+  const { files } = await listRepoWorkspace(config, token);
+  return files;
+}
+
+export async function createFolderMarker(
+  config: Pick<GitHubConfig, 'owner' | 'repo' | 'branch'>,
+  token: string,
+  folderPath: string
+): Promise<{ sha: string }> {
+  const markerPath = folderPath.replace(/\/+$/, '') + '/.gitkeep';
+  return putTextFile(config, token, markerPath, '', null, 'Create folder ' + folderPath);
+}
+
+export async function deleteFolderMarker(
+  config: Pick<GitHubConfig, 'owner' | 'repo' | 'branch'>,
+  token: string,
+  folderPath: string,
+  sha: string
+): Promise<void> {
+  const markerPath = folderPath.replace(/\/+$/, '') + '/.gitkeep';
+  await deleteRemoteFile(config, token, markerPath, sha, 'Delete folder ' + folderPath);
 }
 
 export async function fetchTextFile(

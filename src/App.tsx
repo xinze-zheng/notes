@@ -3,37 +3,48 @@ import type {
   ConflictState,
   CursorPos,
   EditorPrefs,
+  FolderRecord,
   GitHubConfig,
   NoteRecord,
   ViewMode,
   VimStatus
 } from './types/note';
-import { createStarterNotes } from './lib/defaults';
+import { createStarterFolders, createStarterNotes } from './lib/defaults';
 import {
   clearAllLocalData,
+  deleteFolder as dbDeleteFolder,
   deleteNote as dbDeleteNote,
+  getAllFolders,
   getAllNotes,
   getAsset,
   putAsset,
+  putFolder,
   putNote
 } from './lib/db';
 import { decryptSecret, encryptSecret } from './lib/crypto';
 import {
   GitHubConflictError,
+  createFolderMarker,
+  deleteFolderMarker,
   deleteRemoteFile,
   fetchBinaryFile,
   fetchTextFile,
-  listMarkdownFiles,
+  listRepoWorkspace,
   putBinaryFile,
   putTextFile
 } from './lib/github';
 import { generateAssetPath, prepareImageForUpload } from './lib/images';
 import { toggleTaskAtLine } from './lib/markdown';
 import {
+  basename,
   computeRelativeAssetPath,
+  dirname,
   ensureMarkdownExt,
+  isPathInsideFolder,
   normalizeFolderPrefix,
-  normalizeRepoPath
+  normalizeRepoPath,
+  remapPathPrefix,
+  rewriteRelativeImagesOnMove
 } from './lib/paths';
 import {
   clearAllStoredTokens,
@@ -94,6 +105,7 @@ function formatConflictCopyPath(path: string): string {
 
 export function App() {
   const [notes, setNotes] = useState<NoteRecord[]>([]);
+  const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [activePath, setActivePath] = useState<string>('');
   const [ready, setReady] = useState(false);
 
@@ -138,6 +150,8 @@ export function App() {
 
   const notesRef = useRef(notes);
   notesRef.current = notes;
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
   const activePathRef = useRef(activePath);
   activePathRef.current = activePath;
   const configRef = useRef(config);
@@ -201,8 +215,11 @@ export function App() {
 
       setIsSyncing(true);
       try {
-        const remoteFiles = await listMarkdownFiles(cfg, tok);
-        const existingList = await getAllNotes();
+        const { files: remoteFiles, folders: remoteFolders } = await listRepoWorkspace(cfg, tok);
+        const [existingList, existingFolderList] = await Promise.all([
+          getAllNotes(),
+          getAllFolders()
+        ]);
         const existingMap = new Map(existingList.map((n) => [n.path, n]));
         const nextMap = new Map<string, NoteRecord>();
 
@@ -243,6 +260,24 @@ export function App() {
           a.path.localeCompare(b.path)
         );
 
+        // Merge explicit folders (.gitkeep markers from remote + local-only folders)
+        const nextFolderMap = new Map<string, FolderRecord>();
+        for (const rf of remoteFolders) {
+          nextFolderMap.set(rf.path, {
+            path: rf.path,
+            gitkeepSha: rf.gitkeepSha,
+            updatedAt: Date.now()
+          });
+        }
+        for (const lf of existingFolderList) {
+          if (!nextFolderMap.has(lf.path) && !lf.gitkeepSha) {
+            nextFolderMap.set(lf.path, lf);
+          }
+        }
+        const mergedFolders = Array.from(nextFolderMap.values()).sort((a, b) =>
+          a.path.localeCompare(b.path)
+        );
+
         await Promise.all(merged.map((n) => putNote(n)));
         // Clean up removed remote notes that were not locally dirty
         for (const old of existingList) {
@@ -250,8 +285,15 @@ export function App() {
             await dbDeleteNote(old.path);
           }
         }
+        await Promise.all(mergedFolders.map((f) => putFolder(f)));
+        for (const oldF of existingFolderList) {
+          if (!nextFolderMap.has(oldF.path)) {
+            await dbDeleteFolder(oldF.path);
+          }
+        }
 
         setNotes(merged);
+        setFolders(mergedFolders);
 
         // Reload active note if it became stale or select first available
         const curPath = activePathRef.current;
@@ -274,7 +316,9 @@ export function App() {
           }
         }
 
-        flashStatus('已同步仓库目录（共 ' + remoteFiles.length + ' 篇远端笔记）');
+        flashStatus(
+          '已同步仓库目录（' + remoteFiles.length + ' 篇笔记，' + remoteFolders.length + ' 个文件夹）'
+        );
       } catch (err) {
         flashStatus('拉取仓库失败：' + (err instanceof Error ? err.message : String(err)), 5500);
       } finally {
@@ -288,14 +332,19 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      let stored = await getAllNotes();
+      let [stored, storedFolders] = await Promise.all([getAllNotes(), getAllFolders()]);
       if (stored.length === 0) {
         stored = createStarterNotes();
         await Promise.all(stored.map((n) => putNote(n)));
+        if (storedFolders.length === 0) {
+          storedFolders = createStarterFolders();
+          await Promise.all(storedFolders.map((f) => putFolder(f)));
+        }
       }
       if (cancelled) return;
 
       setNotes(stored);
+      setFolders(storedFolders);
       const fromHash = readHashNotePath();
       const initial =
         (fromHash && stored.find((n) => n.path === fromHash)) ||
@@ -500,6 +549,59 @@ export function App() {
   );
 
   // Rename / move a note (updates GitHub cleanly when connected)
+  const moveSingleNote = useCallback(
+    async (target: NoteRecord, nextPath: string): Promise<NoteRecord> => {
+      let content = target.content;
+      const tok = tokenRef.current;
+      const cfg = configRef.current;
+
+      if (!target.remoteLoaded && tok) {
+        const fetched = await fetchTextFile(cfg, tok, target.path);
+        content = fetched.content;
+      }
+
+      const rewrittenContent = rewriteRelativeImagesOnMove(content, target.path, nextPath);
+      let nextSha: string | null = null;
+      let dirty = true;
+
+      if (tok && cfg.owner && cfg.repo) {
+        const created = await putTextFile(
+          cfg,
+          tok,
+          nextPath,
+          rewrittenContent,
+          null,
+          'Move ' + target.path + ' to ' + nextPath
+        );
+        nextSha = created.sha;
+        dirty = false;
+        if (target.sha) {
+          await deleteRemoteFile(
+            cfg,
+            tok,
+            target.path,
+            target.sha,
+            'Remove old path ' + target.path
+          );
+        }
+      }
+
+      const moved: NoteRecord = {
+        path: nextPath,
+        content: rewrittenContent,
+        sha: nextSha,
+        dirty,
+        updatedAt: Date.now(),
+        remoteLoaded: true
+      };
+
+      await dbDeleteNote(target.path);
+      await putNote(moved);
+      return moved;
+    },
+    []
+  );
+
   const handleRenameNote = useCallback(
     async (oldPath: string) => {
       const target = notesRef.current.find((n) => n.path === oldPath);
@@ -518,79 +620,305 @@ export function App() {
         return;
       }
 
-      let content = target.content;
-      const tok = tokenRef.current;
-      const cfg = configRef.current;
-
-      if (!target.remoteLoaded && tok) {
-        try {
-          const fetched = await fetchTextFile(cfg, tok, oldPath);
-          content = fetched.content;
-        } catch (err) {
-          flashStatus('读取原笔记失败：' + (err instanceof Error ? err.message : String(err)), 5000);
-          return;
+      setIsSaving(true);
+      try {
+        const moved = await moveSingleNote(target, nextPath);
+        setNotes((prev) =>
+          prev
+            .filter((n) => n.path !== oldPath)
+            .concat(moved)
+            .sort((a, b) => a.path.localeCompare(b.path))
+        );
+        if (activePathRef.current === oldPath) {
+          setActivePath(nextPath);
+          writeHashNotePath(nextPath);
         }
+        flashStatus('已移动到 ' + nextPath);
+      } catch (err) {
+        flashStatus('移动失败：' + (err instanceof Error ? err.message : String(err)), 5000);
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [flashStatus, moveSingleNote]
+  );
+
+  const handleMoveNoteToFolder = useCallback(
+    async (notePath: string, targetFolderPath: string) => {
+      const target = notesRef.current.find((n) => n.path === notePath);
+      if (!target) return;
+      if (dirname(notePath) === targetFolderPath) return;
+
+      const fileName = basename(notePath);
+      const nextPath = normalizeRepoPath(
+        targetFolderPath ? targetFolderPath + '/' + fileName : fileName
+      );
+      if (!nextPath) return;
+      if (notesRef.current.some((n) => n.path === nextPath)) {
+        flashStatus('目标文件夹已存在同名笔记：' + nextPath);
+        return;
       }
 
-      let nextSha: string | null = null;
-      let dirty = true;
+      setIsSaving(true);
+      try {
+        const moved = await moveSingleNote(target, nextPath);
+        setNotes((prev) =>
+          prev
+            .filter((n) => n.path !== notePath)
+            .concat(moved)
+            .sort((a, b) => a.path.localeCompare(b.path))
+        );
+        if (activePathRef.current === notePath) {
+          setActivePath(nextPath);
+          writeHashNotePath(nextPath);
+        }
+        flashStatus(
+          '已将 ' + fileName + ' 移至 ' + (targetFolderPath ? targetFolderPath + '/' : '根目录')
+        );
+      } catch (err) {
+        flashStatus('移动失败：' + (err instanceof Error ? err.message : String(err)), 5000);
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [flashStatus, moveSingleNote]
+  );
 
-      if (tok && cfg.owner && cfg.repo) {
+  // Folder management: create, rename/move, delete (synced via .gitkeep markers in GitHub)
+  const handleCreateFolder = useCallback(
+    async (requestedPath?: string) => {
+      let raw = requestedPath?.trim();
+      if (!raw) {
+        const prompted = window.prompt('输入新文件夹路径（例如 papers/2026）：', '');
+        if (!prompted) return;
+        raw = prompted.trim();
+      }
+
+      const prefix = normalizeFolderPrefix(configRef.current.notesRoot);
+      let normalized = normalizeRepoPath(raw);
+      if (!normalized) {
+        flashStatus('文件夹路径不合法');
+        return;
+      }
+      if (prefix && !normalized.startsWith(prefix + '/') && normalized !== prefix) {
+        normalized = prefix + '/' + normalized;
+      }
+
+      const assetsPrefix = normalizeFolderPrefix(configRef.current.assetsDir);
+      if (assetsPrefix && isPathInsideFolder(normalized, assetsPrefix)) {
+        flashStatus('该路径已被图片附件目录 (' + assetsPrefix + ') 占用，请换一个名称');
+        return;
+      }
+
+      if (foldersRef.current.some((f) => f.path === normalized)) {
+        flashStatus('文件夹已存在：' + normalized);
+        return;
+      }
+
+      const localFolder: FolderRecord = {
+        path: normalized,
+        gitkeepSha: null,
+        updatedAt: Date.now()
+      };
+      await putFolder(localFolder);
+      setFolders((prev) =>
+        prev.concat(localFolder).sort((a, b) => a.path.localeCompare(b.path))
+      );
+
+      const tok = tokenRef.current;
+      const cfg = configRef.current;
+      if (tok && cfg.owner.trim() && cfg.repo.trim()) {
         setIsSaving(true);
         try {
-          const created = await putTextFile(
-            cfg,
-            tok,
-            nextPath,
-            content,
-            null,
-            'Move ' + oldPath + ' to ' + nextPath
+          const { sha } = await createFolderMarker(cfg, tok, normalized);
+          const syncedFolder: FolderRecord = { ...localFolder, gitkeepSha: sha };
+          await putFolder(syncedFolder);
+          setFolders((prev) =>
+            prev.map((f) => (f.path === normalized ? syncedFolder : f))
           );
-          nextSha = created.sha;
-          dirty = false;
-          if (target.sha) {
-            await deleteRemoteFile(
-              cfg,
-              tok,
-              oldPath,
-              target.sha,
-              'Remove old path ' + oldPath
-            );
-          }
+          flashStatus('已创建文件夹 ' + normalized + '/ 并同步到 GitHub');
         } catch (err) {
-          flashStatus('远端重命名失败：' + (err instanceof Error ? err.message : String(err)), 5000);
-          setIsSaving(false);
-          return;
+          flashStatus(
+            '文件夹已在本地创建，但同步 .gitkeep 失败：' +
+              (err instanceof Error ? err.message : String(err)),
+            5000
+          );
         } finally {
           setIsSaving(false);
         }
+      } else {
+        flashStatus('已创建文件夹 ' + normalized + '/');
       }
-
-      const moved: NoteRecord = {
-        path: nextPath,
-        content,
-        sha: nextSha,
-        dirty,
-        updatedAt: Date.now(),
-        remoteLoaded: true
-      };
-
-      await dbDeleteNote(oldPath);
-      await putNote(moved);
-      setNotes((prev) =>
-        prev
-          .filter((n) => n.path !== oldPath)
-          .concat(moved)
-          .sort((a, b) => a.path.localeCompare(b.path))
-      );
-
-      if (activePathRef.current === oldPath) {
-        setActivePath(nextPath);
-        writeHashNotePath(nextPath);
-      }
-      flashStatus('已移动到 ' + nextPath);
     },
     [flashStatus]
+  );
+
+  const handleRenameFolder = useCallback(
+    async (oldFolderPath: string) => {
+      const nextRaw = window.prompt('重命名或移动文件夹路径：', oldFolderPath);
+      if (!nextRaw || nextRaw.trim() === oldFolderPath) return;
+
+      const nextFolderPath = normalizeRepoPath(nextRaw.trim());
+      if (!nextFolderPath) {
+        flashStatus('文件夹路径不合法');
+        return;
+      }
+      if (nextFolderPath === oldFolderPath) return;
+      if (isPathInsideFolder(nextFolderPath, oldFolderPath)) {
+        flashStatus('不能把文件夹移动到它自己的子目录中');
+        return;
+      }
+
+      const affectedNotes = notesRef.current.filter((n) =>
+        isPathInsideFolder(n.path, oldFolderPath)
+      );
+      for (const n of affectedNotes) {
+        const dest = remapPathPrefix(n.path, oldFolderPath, nextFolderPath);
+        if (
+          notesRef.current.some(
+            (existing) => existing.path === dest && !isPathInsideFolder(existing.path, oldFolderPath)
+          )
+        ) {
+          flashStatus('目标位置存在冲突笔记：' + dest);
+          return;
+        }
+      }
+
+      setIsSaving(true);
+      try {
+        const movedMap = new Map<string, NoteRecord>();
+        for (const n of affectedNotes) {
+          const dest = remapPathPrefix(n.path, oldFolderPath, nextFolderPath);
+          const moved = await moveSingleNote(n, dest);
+          movedMap.set(n.path, moved);
+        }
+
+        const tok = tokenRef.current;
+        const cfg = configRef.current;
+        const affectedFolders = foldersRef.current.filter((f) =>
+          isPathInsideFolder(f.path, oldFolderPath)
+        );
+        const nextFolderRecords: FolderRecord[] = [];
+
+        for (const f of affectedFolders) {
+          const destFolder = remapPathPrefix(f.path, oldFolderPath, nextFolderPath);
+          let newSha: string | null = null;
+          if (tok && cfg.owner && cfg.repo && f.gitkeepSha) {
+            const created = await createFolderMarker(cfg, tok, destFolder);
+            newSha = created.sha;
+            await deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha);
+          }
+          await dbDeleteFolder(f.path);
+          const remapped: FolderRecord = {
+            path: destFolder,
+            gitkeepSha: newSha,
+            updatedAt: Date.now()
+          };
+          await putFolder(remapped);
+          nextFolderRecords.push(remapped);
+        }
+
+        // Ensure renamed folder record exists if it was previously implicit or empty
+        if (!nextFolderRecords.some((f) => f.path === nextFolderPath)) {
+          const ensureRec: FolderRecord = {
+            path: nextFolderPath,
+            gitkeepSha: null,
+            updatedAt: Date.now()
+          };
+          await putFolder(ensureRec);
+          nextFolderRecords.push(ensureRec);
+        }
+
+        setNotes((prev) =>
+          prev
+            .map((n) => movedMap.get(n.path) ?? n)
+            .sort((a, b) => a.path.localeCompare(b.path))
+        );
+        setFolders((prev) =>
+          prev
+            .filter((f) => !isPathInsideFolder(f.path, oldFolderPath))
+            .concat(nextFolderRecords)
+            .sort((a, b) => a.path.localeCompare(b.path))
+        );
+
+        if (isPathInsideFolder(activePathRef.current, oldFolderPath)) {
+          const nextActive = remapPathPrefix(activePathRef.current, oldFolderPath, nextFolderPath);
+          setActivePath(nextActive);
+          writeHashNotePath(nextActive);
+        }
+
+        flashStatus(
+          '已将文件夹移至 ' + nextFolderPath + '/（同步移动 ' + affectedNotes.length + ' 篇笔记）'
+        );
+      } catch (err) {
+        flashStatus('重命名文件夹失败：' + (err instanceof Error ? err.message : String(err)), 5500);
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [flashStatus, moveSingleNote]
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderPath: string) => {
+      const affectedNotes = notesRef.current.filter((n) =>
+        isPathInsideFolder(n.path, folderPath)
+      );
+      const affectedFolders = foldersRef.current.filter((f) =>
+        isPathInsideFolder(f.path, folderPath)
+      );
+
+      const msg =
+        affectedNotes.length > 0
+          ? '确定删除文件夹 "' +
+            folderPath +
+            '" 以及其中的 ' +
+            affectedNotes.length +
+            ' 篇笔记吗？' +
+            (tokenRef.current ? '\n（将同时从私有 GitHub 仓库删除）' : '')
+          : '确定删除空文件夹 "' + folderPath + '" 吗？';
+
+      if (!window.confirm(msg)) return;
+
+      const tok = tokenRef.current;
+      const cfg = configRef.current;
+      setIsSaving(true);
+      try {
+        for (const n of affectedNotes) {
+          if (tok && n.sha) {
+            await deleteRemoteFile(cfg, tok, n.path, n.sha);
+          }
+          await dbDeleteNote(n.path);
+        }
+        for (const f of affectedFolders) {
+          if (tok && f.gitkeepSha) {
+            await deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha);
+          }
+          await dbDeleteFolder(f.path);
+        }
+
+        const remainingNotes = notesRef.current.filter(
+          (n) => !isPathInsideFolder(n.path, folderPath)
+        );
+        setNotes(remainingNotes);
+        setFolders((prev) => prev.filter((f) => !isPathInsideFolder(f.path, folderPath)));
+
+        if (isPathInsideFolder(activePathRef.current, folderPath)) {
+          const next = remainingNotes[0];
+          if (next) {
+            void handleSelectNote(next.path);
+          } else {
+            setActivePath('');
+          }
+        }
+        flashStatus('已删除文件夹 ' + folderPath + '/');
+      } catch (err) {
+        flashStatus('删除文件夹失败：' + (err instanceof Error ? err.message : String(err)), 5500);
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [flashStatus, handleSelectNote]
   );
 
   // Delete note locally and remotely
@@ -936,11 +1264,12 @@ export function App() {
   }, []);
 
   const handleExportWorkspaceJson = useCallback(async () => {
-    const all = await getAllNotes();
+    const [all, allFolders] = await Promise.all([getAllNotes(), getAllFolders()]);
     const payload = {
       exportedAt: new Date().toISOString(),
-      version: 1,
-      notes: all
+      version: 2,
+      notes: all,
+      folders: allFolders
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json;charset=utf-8'
@@ -958,7 +1287,7 @@ export function App() {
     async (file: File) => {
       try {
         const text = await file.text();
-        const parsed = JSON.parse(text) as { notes?: NoteRecord[] };
+        const parsed = JSON.parse(text) as { notes?: NoteRecord[]; folders?: FolderRecord[] };
         if (!Array.isArray(parsed.notes)) {
           throw new Error('备份文件格式无效');
         }
@@ -975,8 +1304,21 @@ export function App() {
             remoteLoaded: true
           });
         }
-        const refreshed = await getAllNotes();
+        if (Array.isArray(parsed.folders)) {
+          for (const item of parsed.folders) {
+            if (typeof item.path !== 'string') continue;
+            const norm = normalizeRepoPath(item.path);
+            if (!norm) continue;
+            await putFolder({
+              path: norm,
+              gitkeepSha: item.gitkeepSha ?? null,
+              updatedAt: item.updatedAt || Date.now()
+            });
+          }
+        }
+        const [refreshed, refreshedFolders] = await Promise.all([getAllNotes(), getAllFolders()]);
         setNotes(refreshed.sort((a, b) => a.path.localeCompare(b.path)));
+        setFolders(refreshedFolders.sort((a, b) => a.path.localeCompare(b.path)));
         flashStatus('已导入备份（共 ' + parsed.notes.length + ' 篇）');
       } catch (err) {
         flashStatus('导入失败：' + (err instanceof Error ? err.message : String(err)), 5000);
@@ -991,8 +1333,11 @@ export function App() {
     }
     await clearAllLocalData();
     const starter = createStarterNotes();
+    const starterFolders = createStarterFolders();
     await Promise.all(starter.map((n) => putNote(n)));
+    await Promise.all(starterFolders.map((f) => putFolder(f)));
     setNotes(starter);
+    setFolders(starterFolders);
     setActivePath(starter[0].path);
     writeHashNotePath(starter[0].path);
     setSettingsOpen(false);
@@ -1088,6 +1433,7 @@ export function App() {
         {!zenMode && sidebarOpen && (
           <Sidebar
             notes={notes}
+            folders={folders}
             activePath={activePath}
             isConnected={isConnected}
             isSyncing={isSyncing}
@@ -1095,6 +1441,12 @@ export function App() {
             onCreateNote={(path) => void handleCreateNote(path)}
             onRenameNote={(path) => void handleRenameNote(path)}
             onDeleteNote={(path) => void handleDeleteNote(path)}
+            onCreateFolder={(path) => void handleCreateFolder(path)}
+            onRenameFolder={(path) => void handleRenameFolder(path)}
+            onDeleteFolder={(path) => void handleDeleteFolder(path)}
+            onMoveNoteToFolder={(notePath, folderPath) =>
+              void handleMoveNoteToFolder(notePath, folderPath)
+            }
             onSyncPull={() => void pullRemoteTree()}
             onExportCurrent={handleExportCurrentMd}
           />
@@ -1114,6 +1466,7 @@ export function App() {
                     onChange={handleContentChange}
                     onSaveRequest={() => void pushNote()}
                     onNewNoteRequest={(p) => void handleCreateNote(p)}
+                    onCreateFolderRequest={(p) => void handleCreateFolder(p)}
                     onPasteImages={(files) => void handleInsertImages(files)}
                     onVimStatusChange={setVimStatus}
                     onCursorChange={setCursor}

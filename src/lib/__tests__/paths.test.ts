@@ -4,7 +4,10 @@ import {
   computeRelativeAssetPath,
   encodeGitHubPath,
   ensureMarkdownExt,
+  isPathInsideFolder,
   normalizeRepoPath,
+  remapPathPrefix,
+  rewriteRelativeImagesOnMove,
   resolveMarkdownImagePath
 } from '../paths';
 
@@ -53,9 +56,35 @@ describe('paths utilities', () => {
       { path: 'zeta.md', content: '', sha: null, dirty: false, updatedAt: 1, remoteLoaded: true },
       { path: 'papers/a.md', content: '', sha: null, dirty: false, updatedAt: 1, remoteLoaded: true },
       { path: 'alpha.md', content: '', sha: null, dirty: false, updatedAt: 1, remoteLoaded: true }
-    ]);
-    expect(tree.map((n) => n.name)).toEqual(['papers', 'alpha.md', 'zeta.md']);
+    ], ['inbox', 'papers/2026']);
+    expect(tree.map((n) => n.name)).toEqual(['inbox', 'papers', 'alpha.md', 'zeta.md']);
     expect(tree[0].kind).toBe('folder');
-    expect(tree[0].children?.[0].path).toBe('papers/a.md');
+    expect(tree[0].noteCount).toBe(0);
+    expect(tree[1].noteCount).toBe(1);
+    expect(tree[1].children?.map((n) => n.name)).toEqual(['2026', 'a.md']);
+  });
+
+  it('checks folder containment and remaps prefixes accurately', () => {
+    expect(isPathInsideFolder('papers/a.md', 'papers')).toBe(true);
+    expect(isPathInsideFolder('papers2/a.md', 'papers')).toBe(false);
+    expect(remapPathPrefix('papers/ml/a.md', 'papers', 'research/2026')).toBe(
+      'research/2026/ml/a.md'
+    );
+  });
+
+  it('rewrites relative markdown image paths when moving a note across folder depths', () => {
+    const src = [
+      '![local](assets/2026-12-05/a.webp)',
+      '![web](https://example.com/pic.png)',
+      '![titled](./assets/2026-12-05/b.png "fig 2")'
+    ].join('\n');
+    const movedDeeper = rewriteRelativeImagesOnMove(src, 'note.md', 'papers/sys/note.md');
+    expect(movedDeeper).toContain('![local](../../assets/2026-12-05/a.webp)');
+    expect(movedDeeper).toContain('![web](https://example.com/pic.png)');
+    expect(movedDeeper).toContain('![titled](../../assets/2026-12-05/b.png "fig 2")');
+
+    const movedBack = rewriteRelativeImagesOnMove(movedDeeper, 'papers/sys/note.md', 'note.md');
+    expect(movedBack).toContain('![local](assets/2026-12-05/a.webp)');
+    expect(movedBack).toContain('![titled](assets/2026-12-05/b.png "fig 2")');
   });
 });

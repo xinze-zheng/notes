@@ -1,4 +1,4 @@
-import type { EditorPrefs, GitHubConfig, NoteRecord } from '../types/note';
+import type { EditorPrefs, FolderRecord, GitHubConfig, NoteRecord } from '../types/note';
 
 export const DEFAULT_GITHUB_CONFIG: GitHubConfig = {
   owner: 'xinze-zheng',
@@ -35,5 +35,13 @@ export function createStarterNotes(): NoteRecord[] {
       updatedAt: now,
       remoteLoaded: true
     }
+  ];
+}
+
+export function createStarterFolders(): FolderRecord[] {
+  const now = Date.now();
+  return [
+    { path: 'inbox', gitkeepSha: null, updatedAt: now },
+    { path: 'papers', gitkeepSha: null, updatedAt: now }
   ];
 }

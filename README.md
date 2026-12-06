@@ -5,6 +5,8 @@
 ## 核心特性
 
 - **Vim 编辑体验**：基于 CodeMirror 6 + `@replit/codemirror-vim`，支持 Normal/Insert/Visual/Block、`:w` 推送、`:new <path>` 新建、可选 `jk` 退出 Insert、相对行号（`relativenumber`）以及移动端辅助键条。
+- **多级文件夹管理**：支持创建/嵌套/重命名/删除文件夹（空文件夹通过 `.gitkeep` 跨设备同步，自动过滤图片附件目录）、在文件夹内直接新建笔记或子目录、全部展开/折叠，以及拖拽笔记到文件夹或根目录，移动笔记时自动重写相对路径图片链接。
+- **Vim 命令补充**：除 `:w` 与 `:new <path>` 外，还支持 `:mkdir <folder>` 直接新建文件夹。
 - **Markdown + LaTeX 数学公式**：内置 KaTeX 渲染行内 `$...$` / `\(...\)` 与块级 `$$...$$` / `\[...\]`（兼容中英文混排且不误判 `$5 和 $10`），支持代码高亮与可点击任务清单。
 - **剪贴板 / 拖拽插图（含私有仓库预览）**：在编辑器里直接 `Cmd/Ctrl+V` 粘贴截图或拖入图片，立即存入本地 IndexedDB 并自动上传至私有仓库 `assets/YYYY-MM-DD/`（默认将 >200 KB 截图无感转为 WebP），同时插入标准相对路径 Markdown，兼容 VS Code、Obsidian 与 GitHub；预览区通过鉴权 API + 本地缓存直接渲染私有仓库图片。
 - **安全与同源保护**：所有 Markdown 渲染经过两阶段 DOMPurify XSS 清洗与生产环境 CSP 限制；提供 3 种 Token 存储策略（推荐 **PBKDF2 + AES-GCM 口令加密存入本地**，避免在 `xinze-zheng.github.io` 共享同源下暴露明文 PAT）。
@@ -42,4 +44,3 @@ npm test
 npm run dev
 npm run build
 ```
-

@@ -117,8 +117,83 @@ export function encodeGitHubPath(path: string): string {
     .join('/');
 }
 
-export function buildFileTree(notes: NoteRecord[]): FileTreeNode[] {
+export function isPathInsideFolder(path: string, folderPath: string): boolean {
+  const normPath = normalizeRepoPath(path);
+  const normFolder = normalizeRepoPath(folderPath);
+  if (!normPath || !normFolder) return false;
+  return normPath === normFolder || normPath.startsWith(normFolder + '/');
+}
+
+export function remapPathPrefix(path: string, oldFolder: string, newFolder: string): string {
+  const normPath = normalizeRepoPath(path) ?? path;
+  const normOld = normalizeRepoPath(oldFolder) ?? oldFolder;
+  const normNew = normalizeRepoPath(newFolder) ?? '';
+
+  if (normPath === normOld) return normNew;
+  if (normPath.startsWith(normOld + '/')) {
+    const rest = normPath.slice(normOld.length + 1);
+    return normNew ? normNew + '/' + rest : rest;
+  }
+  return normPath;
+}
+
+/**
+ * Rewrites relative Markdown image paths when a note moves to another directory depth,
+ * so pasted screenshots stay valid without touching external URLs.
+ */
+export function rewriteRelativeImagesOnMove(
+  markdown: string,
+  oldNotePath: string,
+  newNotePath: string
+): string {
+  if (dirname(oldNotePath) === dirname(newNotePath)) {
+    return markdown;
+  }
+
+  return markdown.replace(
+    /(!\[[^\]]*\]\()([^)\s]+)([^)]*\))/g,
+    (full, prefix: string, rawSrc: string, suffix: string) => {
+      const resolved = resolveMarkdownImagePath(oldNotePath, rawSrc);
+      if (!resolved) return full;
+      const nextRel = computeRelativeAssetPath(newNotePath, resolved);
+      return prefix + nextRel + suffix;
+    }
+  );
+}
+
+export function buildFileTree(
+  notes: NoteRecord[],
+  explicitFolders: string[] = []
+): FileTreeNode[] {
   const rootChildren: FileTreeNode[] = [];
+
+  const ensureFolderChain = (folderPath: string) => {
+    const norm = normalizeRepoPath(folderPath);
+    if (!norm) return;
+    const segments = norm.split('/').filter(Boolean);
+    let currentLevel = rootChildren;
+    let accumulated = '';
+
+    for (const seg of segments) {
+      accumulated = accumulated ? accumulated + '/' + seg : seg;
+      let folder = currentLevel.find((n) => n.kind === 'folder' && n.name === seg);
+      if (!folder) {
+        folder = {
+          name: seg,
+          path: accumulated,
+          kind: 'folder',
+          children: [],
+          noteCount: 0
+        };
+        currentLevel.push(folder);
+      }
+      currentLevel = folder.children!;
+    }
+  };
+
+  for (const folderPath of explicitFolders) {
+    ensureFolderChain(folderPath);
+  }
 
   for (const note of notes) {
     const segments = note.path.split('/').filter(Boolean);
@@ -144,7 +219,8 @@ export function buildFileTree(notes: NoteRecord[]): FileTreeNode[] {
             name: seg,
             path: accumulated,
             kind: 'folder',
-            children: []
+            children: [],
+            noteCount: 0
           };
           currentLevel.push(folder);
         }
@@ -164,5 +240,16 @@ export function buildFileTree(notes: NoteRecord[]): FileTreeNode[] {
     return nodes;
   };
 
-  return sortNodes(rootChildren);
+  const countNotes = (node: FileTreeNode): number => {
+    if (node.kind === 'file') return 1;
+    const total = (node.children ?? []).reduce((sum, child) => sum + countNotes(child), 0);
+    node.noteCount = total;
+    return total;
+  };
+
+  const sorted = sortNodes(rootChildren);
+  for (const node of sorted) {
+    countNotes(node);
+  }
+  return sorted;
 }

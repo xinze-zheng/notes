@@ -12,6 +12,14 @@ export interface NoteRecord {
   remoteLoaded: boolean;
 }
 
+export interface FolderRecord {
+  /** Normalized repository-relative folder path, e.g. "papers/2026" */
+  path: string;
+  /** GitHub SHA of "<path>/.gitkeep" when synced; null if local-only or implicit */
+  gitkeepSha: string | null;
+  updatedAt: number;
+}
+
 export interface AssetRecord {
   /** Normalized repository-relative path, e.g. "assets/2026-12-05/img.png" */
   path: string;
@@ -76,4 +84,5 @@ export interface FileTreeNode {
   kind: 'folder' | 'file';
   children?: FileTreeNode[];
   note?: NoteRecord;
+  noteCount?: number;
 }
