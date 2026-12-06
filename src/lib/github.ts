@@ -97,6 +97,7 @@ async function ghFetch<T>(
   init: RequestInit = {}
 ): Promise<T> {
   const res = await fetch(API_BASE + urlPath, {
+    cache: 'no-store',
     ...init,
     headers: {
       ...buildHeaders(token),

@@ -35,6 +35,7 @@ import {
 } from './lib/github';
 import { generateAssetPath, prepareImageForUpload } from './lib/images';
 import { toggleTaskAtLine } from './lib/markdown';
+import { SerialQueue, classifyPushConflict } from './lib/syncQueue';
 import {
   basename,
   computeRelativeAssetPath,
@@ -143,6 +144,7 @@ export function App() {
   const statusTimerRef = useRef<number | null>(null);
   const autoSaveDbTimerRef = useRef<number | null>(null);
   const autoPushTimerRef = useRef<number | null>(null);
+  const repoWriteQueueRef = useRef(new SerialQueue());
 
   // In-memory Object URL cache + inflight request deduper for private GitHub images
   const assetUrlCacheRef = useRef<Map<string, string>>(new Map());
@@ -158,6 +160,20 @@ export function App() {
   configRef.current = config;
   const tokenRef = useRef(token);
   tokenRef.current = token;
+
+  const updateNotes = useCallback((updater: (prev: NoteRecord[]) => NoteRecord[]) => {
+    const next = updater(notesRef.current);
+    notesRef.current = next;
+    setNotes(next);
+    return next;
+  }, []);
+
+  const updateFolders = useCallback((updater: (prev: FolderRecord[]) => FolderRecord[]) => {
+    const next = updater(foldersRef.current);
+    foldersRef.current = next;
+    setFolders(next);
+    return next;
+  }, []);
 
   const isConnected = Boolean(token && config.owner.trim() && config.repo.trim());
 
@@ -292,8 +308,8 @@ export function App() {
           }
         }
 
-        setNotes(merged);
-        setFolders(mergedFolders);
+        updateNotes(() => merged);
+        updateFolders(() => mergedFolders);
 
         // Reload active note if it became stale or select first available
         const curPath = activePathRef.current;
@@ -309,10 +325,11 @@ export function App() {
               sha: fetched.sha,
               dirty: false,
               remoteLoaded: true,
+              lastSyncedContent: fetched.content,
               updatedAt: Date.now()
             };
             await putNote(loaded);
-            setNotes((prev) => prev.map((n) => (n.path === loaded.path ? loaded : n)));
+            updateNotes((prev) => prev.map((n) => (n.path === loaded.path ? loaded : n)));
           }
         }
 
@@ -343,8 +360,8 @@ export function App() {
       }
       if (cancelled) return;
 
-      setNotes(stored);
-      setFolders(storedFolders);
+      updateNotes(() => stored);
+      updateFolders(() => storedFolders);
       const fromHash = readHashNotePath();
       const initial =
         (fromHash && stored.find((n) => n.path === fromHash)) ||
@@ -394,10 +411,11 @@ export function App() {
             sha: fetched.sha,
             dirty: false,
             remoteLoaded: true,
+            lastSyncedContent: fetched.content,
             updatedAt: Date.now()
           };
           await putNote(loaded);
-          setNotes((prev) => prev.map((n) => (n.path === path ? loaded : n)));
+          updateNotes((prev) => prev.map((n) => (n.path === path ? loaded : n)));
         } catch (err) {
           flashStatus('加载远端笔记失败：' + (err instanceof Error ? err.message : String(err)), 5000);
         } finally {
@@ -412,11 +430,18 @@ export function App() {
   const pushNote = useCallback(
     async (pathToSave?: string, forceSha?: string | null) => {
       const path = pathToSave ?? activePathRef.current;
-      const target = notesRef.current.find((n) => n.path === path);
-      if (!target) return;
+      if (!path) return;
 
-      // Always flush latest local draft to IndexedDB first
-      await putNote(target);
+      if (autoPushTimerRef.current) {
+        window.clearTimeout(autoPushTimerRef.current);
+        autoPushTimerRef.current = null;
+      }
+
+      const initialTarget = notesRef.current.find((n) => n.path === path);
+      if (!initialTarget) return;
+
+      // Always flush latest local draft to IndexedDB immediately
+      await putNote(initialTarget);
 
       const tok = tokenRef.current;
       const cfg = configRef.current;
@@ -425,50 +450,109 @@ export function App() {
         return;
       }
 
-      setIsSaving(true);
-      try {
-        const useSha = forceSha !== undefined ? forceSha : target.sha;
-        const { sha: nextSha } = await putTextFile(cfg, tok, target.path, target.content, useSha);
+      await repoWriteQueueRef.current.enqueue(async () => {
+        // Re-read the freshest state once this queued write gets its turn
+        const latest = notesRef.current.find((n) => n.path === path);
+        if (!latest) return;
 
-        const syncedNote: NoteRecord = {
-          ...target,
-          sha: nextSha,
-          dirty: false,
-          remoteLoaded: true,
-          updatedAt: Date.now()
+        // Skip redundant commits if a previous queued write already synced this exact content
+        if (forceSha === undefined && !latest.dirty && latest.sha) {
+          flashStatus('已是最新 · ' + latest.sha.slice(0, 7));
+          return;
+        }
+
+        const currentTok = tokenRef.current;
+        const currentCfg = configRef.current;
+        if (!currentTok || !currentCfg.owner.trim() || !currentCfg.repo.trim()) {
+          return;
+        }
+
+        const pushedContent = latest.content;
+        const applySyncedSha = async (nextSha: string, label: string) => {
+          let updatedRecord: NoteRecord | null = null;
+          updateNotes((prev) =>
+            prev.map((n) => {
+              if (n.path !== path) return n;
+              // Preserve any newer keystrokes typed while the network request was in flight
+              const stillDirty = n.content !== pushedContent;
+              updatedRecord = {
+                ...n,
+                sha: nextSha,
+                dirty: stillDirty,
+                remoteLoaded: true,
+                lastSyncedContent: pushedContent,
+                updatedAt: Date.now()
+              };
+              return updatedRecord;
+            })
+          );
+          if (updatedRecord) {
+            await putNote(updatedRecord);
+          }
+          flashStatus(label + ' · ' + nextSha.slice(0, 7));
         };
-        await putNote(syncedNote);
-        setNotes((prev) => prev.map((n) => (n.path === target.path ? syncedNote : n)));
-        flashStatus('已推送到 GitHub · ' + nextSha.slice(0, 7));
-      } catch (err) {
-        if (err instanceof GitHubConflictError) {
-          try {
-            const remote = await fetchTextFile(cfg, tok, target.path);
-            setConflict({
-              path: target.path,
-              localContent: target.content,
-              remoteContent: remote.content,
-              remoteSha: remote.sha
-            });
-            flashStatus('检测到远端版本冲突，请选择合并策略', 5000);
-          } catch (fetchErr) {
+
+        setIsSaving(true);
+        try {
+          const useSha = forceSha !== undefined ? forceSha : latest.sha;
+          const { sha: nextSha } = await putTextFile(
+            currentCfg,
+            currentTok,
+            latest.path,
+            pushedContent,
+            useSha
+          );
+          await applySyncedSha(nextSha, '已推送到 GitHub');
+        } catch (err) {
+          if (err instanceof GitHubConflictError) {
+            try {
+              const remote = await fetchTextFile(currentCfg, currentTok, latest.path);
+              const decision = classifyPushConflict({
+                pushedContent,
+                lastSyncedContent: latest.lastSyncedContent,
+                remoteContent: remote.content,
+                remoteSha: remote.sha
+              });
+
+              if (decision.kind === 'already_synced') {
+                await applySyncedSha(remote.sha, '已与远端一致');
+              } else if (decision.kind === 'auto_retry') {
+                const retried = await putTextFile(
+                  currentCfg,
+                  currentTok,
+                  latest.path,
+                  pushedContent,
+                  decision.remoteSha
+                );
+                await applySyncedSha(retried.sha, '已推送到 GitHub');
+              } else {
+                setConflict({
+                  path: latest.path,
+                  localContent: pushedContent,
+                  remoteContent: remote.content,
+                  remoteSha: remote.sha
+                });
+                flashStatus('检测到远端版本冲突，请选择合并策略', 5000);
+              }
+            } catch (fetchErr) {
+              flashStatus(
+                '推送冲突且无法读取远端：' +
+                  (fetchErr instanceof Error ? fetchErr.message : String(fetchErr)),
+                5500
+              );
+            }
+          } else {
             flashStatus(
-              '推送冲突且无法读取远端：' +
-                (fetchErr instanceof Error ? fetchErr.message : String(fetchErr)),
+              '推送失败（本地草稿已保留）：' + (err instanceof Error ? err.message : String(err)),
               5500
             );
           }
-        } else {
-          flashStatus(
-            '推送失败（本地草稿已保留）：' + (err instanceof Error ? err.message : String(err)),
-            5500
-          );
+        } finally {
+          setIsSaving(false);
         }
-      } finally {
-        setIsSaving(false);
-      }
+      });
     },
-    [flashStatus]
+    [flashStatus, updateNotes]
   );
 
   // Update active note content in memory + debounced IndexedDB save + optional auto-push
@@ -478,7 +562,7 @@ export function App() {
       if (!path) return;
       const now = Date.now();
 
-      setNotes((prev) =>
+      updateNotes((prev) =>
         prev.map((n) =>
           n.path === path
             ? { ...n, content: nextContent, dirty: true, updatedAt: now, remoteLoaded: true }
@@ -499,7 +583,7 @@ export function App() {
         }, 8000);
       }
     },
-    [pushNote]
+    [pushNote, updateNotes]
   );
 
   // Create new note (supports :new papers/foo.md or sidebar button)
@@ -539,65 +623,68 @@ export function App() {
       };
 
       await putNote(created);
-      setNotes((prev) => [...prev, created].sort((a, b) => a.path.localeCompare(b.path)));
+      updateNotes((prev) => [...prev, created].sort((a, b) => a.path.localeCompare(b.path)));
       setActivePath(created.path);
       writeHashNotePath(created.path);
       flashStatus('已新建 ' + created.path + '（按 :w 推送到 GitHub）');
       window.setTimeout(() => editorRef.current?.focus(), 20);
     },
-    [flashStatus, handleSelectNote]
+    [flashStatus, handleSelectNote, updateNotes]
   );
 
   // Rename / move a note (updates GitHub cleanly when connected)
   const moveSingleNote = useCallback(
     async (target: NoteRecord, nextPath: string): Promise<NoteRecord> => {
-      let content = target.content;
-      const tok = tokenRef.current;
-      const cfg = configRef.current;
+      return repoWriteQueueRef.current.enqueue(async () => {
+        let content = target.content;
+        const tok = tokenRef.current;
+        const cfg = configRef.current;
 
-      if (!target.remoteLoaded && tok) {
-        const fetched = await fetchTextFile(cfg, tok, target.path);
-        content = fetched.content;
-      }
+        if (!target.remoteLoaded && tok) {
+          const fetched = await fetchTextFile(cfg, tok, target.path);
+          content = fetched.content;
+        }
 
-      const rewrittenContent = rewriteRelativeImagesOnMove(content, target.path, nextPath);
-      let nextSha: string | null = null;
-      let dirty = true;
+        const rewrittenContent = rewriteRelativeImagesOnMove(content, target.path, nextPath);
+        let nextSha: string | null = null;
+        let dirty = true;
 
-      if (tok && cfg.owner && cfg.repo) {
-        const created = await putTextFile(
-          cfg,
-          tok,
-          nextPath,
-          rewrittenContent,
-          null,
-          'Move ' + target.path + ' to ' + nextPath
-        );
-        nextSha = created.sha;
-        dirty = false;
-        if (target.sha) {
-          await deleteRemoteFile(
+        if (tok && cfg.owner && cfg.repo) {
+          const created = await putTextFile(
             cfg,
             tok,
-            target.path,
-            target.sha,
-            'Remove old path ' + target.path
+            nextPath,
+            rewrittenContent,
+            null,
+            'Move ' + target.path + ' to ' + nextPath
           );
+          nextSha = created.sha;
+          dirty = false;
+          if (target.sha) {
+            await deleteRemoteFile(
+              cfg,
+              tok,
+              target.path,
+              target.sha,
+              'Remove old path ' + target.path
+            );
+          }
         }
-      }
 
-      const moved: NoteRecord = {
-        path: nextPath,
-        content: rewrittenContent,
-        sha: nextSha,
-        dirty,
-        updatedAt: Date.now(),
-        remoteLoaded: true
-      };
+        const moved: NoteRecord = {
+          path: nextPath,
+          content: rewrittenContent,
+          sha: nextSha,
+          dirty,
+          updatedAt: Date.now(),
+          remoteLoaded: true,
+          lastSyncedContent: dirty ? target.lastSyncedContent : rewrittenContent
+        };
 
-      await dbDeleteNote(target.path);
-      await putNote(moved);
-      return moved;
+        await dbDeleteNote(target.path);
+        await putNote(moved);
+        return moved;
+      });
     },
     []
   );
@@ -623,7 +710,7 @@ export function App() {
       setIsSaving(true);
       try {
         const moved = await moveSingleNote(target, nextPath);
-        setNotes((prev) =>
+        updateNotes((prev) =>
           prev
             .filter((n) => n.path !== oldPath)
             .concat(moved)
@@ -640,7 +727,7 @@ export function App() {
         setIsSaving(false);
       }
     },
-    [flashStatus, moveSingleNote]
+    [flashStatus, moveSingleNote, updateNotes]
   );
 
   const handleMoveNoteToFolder = useCallback(
@@ -662,7 +749,7 @@ export function App() {
       setIsSaving(true);
       try {
         const moved = await moveSingleNote(target, nextPath);
-        setNotes((prev) =>
+        updateNotes((prev) =>
           prev
             .filter((n) => n.path !== notePath)
             .concat(moved)
@@ -681,7 +768,7 @@ export function App() {
         setIsSaving(false);
       }
     },
-    [flashStatus, moveSingleNote]
+    [flashStatus, moveSingleNote, updateNotes]
   );
 
   // Folder management: create, rename/move, delete (synced via .gitkeep markers in GitHub)
@@ -721,7 +808,7 @@ export function App() {
         updatedAt: Date.now()
       };
       await putFolder(localFolder);
-      setFolders((prev) =>
+      updateFolders((prev) =>
         prev.concat(localFolder).sort((a, b) => a.path.localeCompare(b.path))
       );
 
@@ -730,10 +817,12 @@ export function App() {
       if (tok && cfg.owner.trim() && cfg.repo.trim()) {
         setIsSaving(true);
         try {
-          const { sha } = await createFolderMarker(cfg, tok, normalized);
+          const { sha } = await repoWriteQueueRef.current.enqueue(() =>
+            createFolderMarker(cfg, tok, normalized)
+          );
           const syncedFolder: FolderRecord = { ...localFolder, gitkeepSha: sha };
           await putFolder(syncedFolder);
-          setFolders((prev) =>
+          updateFolders((prev) =>
             prev.map((f) => (f.path === normalized ? syncedFolder : f))
           );
           flashStatus('已创建文件夹 ' + normalized + '/ 并同步到 GitHub');
@@ -750,7 +839,7 @@ export function App() {
         flashStatus('已创建文件夹 ' + normalized + '/');
       }
     },
-    [flashStatus]
+    [flashStatus, updateFolders]
   );
 
   const handleRenameFolder = useCallback(
@@ -804,9 +893,12 @@ export function App() {
           const destFolder = remapPathPrefix(f.path, oldFolderPath, nextFolderPath);
           let newSha: string | null = null;
           if (tok && cfg.owner && cfg.repo && f.gitkeepSha) {
-            const created = await createFolderMarker(cfg, tok, destFolder);
-            newSha = created.sha;
-            await deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha);
+            const res = await repoWriteQueueRef.current.enqueue(async () => {
+              const created = await createFolderMarker(cfg, tok, destFolder);
+              await deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha!);
+              return created;
+            });
+            newSha = res.sha;
           }
           await dbDeleteFolder(f.path);
           const remapped: FolderRecord = {
@@ -829,12 +921,12 @@ export function App() {
           nextFolderRecords.push(ensureRec);
         }
 
-        setNotes((prev) =>
+        updateNotes((prev) =>
           prev
             .map((n) => movedMap.get(n.path) ?? n)
             .sort((a, b) => a.path.localeCompare(b.path))
         );
-        setFolders((prev) =>
+        updateFolders((prev) =>
           prev
             .filter((f) => !isPathInsideFolder(f.path, oldFolderPath))
             .concat(nextFolderRecords)
@@ -856,7 +948,7 @@ export function App() {
         setIsSaving(false);
       }
     },
-    [flashStatus, moveSingleNote]
+    [flashStatus, moveSingleNote, updateFolders, updateNotes]
   );
 
   const handleDeleteFolder = useCallback(
@@ -886,13 +978,17 @@ export function App() {
       try {
         for (const n of affectedNotes) {
           if (tok && n.sha) {
-            await deleteRemoteFile(cfg, tok, n.path, n.sha);
+            await repoWriteQueueRef.current.enqueue(() =>
+              deleteRemoteFile(cfg, tok, n.path, n.sha!)
+            );
           }
           await dbDeleteNote(n.path);
         }
         for (const f of affectedFolders) {
           if (tok && f.gitkeepSha) {
-            await deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha);
+            await repoWriteQueueRef.current.enqueue(() =>
+              deleteFolderMarker(cfg, tok, f.path, f.gitkeepSha!)
+            );
           }
           await dbDeleteFolder(f.path);
         }
@@ -900,8 +996,8 @@ export function App() {
         const remainingNotes = notesRef.current.filter(
           (n) => !isPathInsideFolder(n.path, folderPath)
         );
-        setNotes(remainingNotes);
-        setFolders((prev) => prev.filter((f) => !isPathInsideFolder(f.path, folderPath)));
+        updateNotes(() => remainingNotes);
+        updateFolders((prev) => prev.filter((f) => !isPathInsideFolder(f.path, folderPath)));
 
         if (isPathInsideFolder(activePathRef.current, folderPath)) {
           const next = remainingNotes[0];
@@ -918,7 +1014,7 @@ export function App() {
         setIsSaving(false);
       }
     },
-    [flashStatus, handleSelectNote]
+    [flashStatus, handleSelectNote, updateFolders, updateNotes]
   );
 
   // Delete note locally and remotely
@@ -938,7 +1034,9 @@ export function App() {
       if (tokenRef.current && target.sha) {
         setIsSaving(true);
         try {
-          await deleteRemoteFile(configRef.current, tokenRef.current, path, target.sha);
+          await repoWriteQueueRef.current.enqueue(() =>
+            deleteRemoteFile(configRef.current, tokenRef.current!, path, target.sha!)
+          );
         } catch (err) {
           flashStatus('远端删除失败：' + (err instanceof Error ? err.message : String(err)), 5000);
           setIsSaving(false);
@@ -950,7 +1048,7 @@ export function App() {
 
       await dbDeleteNote(path);
       const remaining = notesRef.current.filter((n) => n.path !== path);
-      setNotes(remaining);
+      updateNotes(() => remaining);
 
       if (activePathRef.current === path) {
         const next = remaining[0];
@@ -962,7 +1060,7 @@ export function App() {
       }
       flashStatus('已删除 ' + path);
     },
-    [flashStatus, handleSelectNote]
+    [flashStatus, handleSelectNote, updateNotes]
   );
 
   // Clipboard / drop / file-picker image upload pipeline
@@ -1019,7 +1117,7 @@ export function App() {
                 updatedAt: Date.now()
               };
               await putNote(updatedNote);
-              setNotes((prev) => prev.map((n) => (n.path === notePath ? updatedNote : n)));
+              updateNotes((prev) => prev.map((n) => (n.path === notePath ? updatedNote : n)));
             }
           }
 
@@ -1027,12 +1125,14 @@ export function App() {
           if (tokenRef.current && configRef.current.owner && configRef.current.repo) {
             flashStatus('图片已插入，正在上传至私有仓库 (' + kb + ' KB)...', 4000);
             try {
-              const res = await putBinaryFile(
-                configRef.current,
-                tokenRef.current,
-                assetPath,
-                blob,
-                'Add image ' + assetPath
+              const res = await repoWriteQueueRef.current.enqueue(() =>
+                putBinaryFile(
+                  configRef.current,
+                  tokenRef.current!,
+                  assetPath,
+                  blob,
+                  'Add image ' + assetPath
+                )
               );
               remoteSha = res.sha;
               synced = true;
@@ -1061,7 +1161,7 @@ export function App() {
         }
       }
     },
-    [flashStatus]
+    [flashStatus, updateNotes]
   );
 
   // Authenticated private-repo + IndexedDB image resolver used by PreviewPane
@@ -1127,13 +1227,14 @@ export function App() {
       sha: remoteSha,
       dirty: false,
       remoteLoaded: true,
+      lastSyncedContent: remoteContent,
       updatedAt: Date.now()
     };
     await putNote(updated);
-    setNotes((prev) => prev.map((n) => (n.path === path ? updated : n)));
+    updateNotes((prev) => prev.map((n) => (n.path === path ? updated : n)));
     setConflict(null);
     flashStatus('已恢复为远端版本');
-  }, [conflict, flashStatus]);
+  }, [conflict, flashStatus, updateNotes]);
 
   const handleConflictSaveCopy = useCallback(async () => {
     if (!conflict) return;
@@ -1153,10 +1254,11 @@ export function App() {
       sha: remoteSha,
       dirty: false,
       remoteLoaded: true,
+      lastSyncedContent: remoteContent,
       updatedAt: Date.now()
     };
     await Promise.all([putNote(copyNote), putNote(remoteNote)]);
-    setNotes((prev) =>
+    updateNotes((prev) =>
       prev
         .map((n) => (n.path === path ? remoteNote : n))
         .concat(copyNote)
@@ -1164,7 +1266,7 @@ export function App() {
     );
     setConflict(null);
     flashStatus('已把本地内容另存为 ' + copyPath);
-  }, [conflict, flashStatus]);
+  }, [conflict, flashStatus, updateNotes]);
 
   // Save GitHub settings & handle token persistence mode
   const handleSaveGitHub = useCallback(
@@ -1317,14 +1419,14 @@ export function App() {
           }
         }
         const [refreshed, refreshedFolders] = await Promise.all([getAllNotes(), getAllFolders()]);
-        setNotes(refreshed.sort((a, b) => a.path.localeCompare(b.path)));
-        setFolders(refreshedFolders.sort((a, b) => a.path.localeCompare(b.path)));
+        updateNotes(() => refreshed.sort((a, b) => a.path.localeCompare(b.path)));
+        updateFolders(() => refreshedFolders.sort((a, b) => a.path.localeCompare(b.path)));
         flashStatus('已导入备份（共 ' + parsed.notes.length + ' 篇）');
       } catch (err) {
         flashStatus('导入失败：' + (err instanceof Error ? err.message : String(err)), 5000);
       }
     },
-    [flashStatus]
+    [flashStatus, updateFolders, updateNotes]
   );
 
   const handleResetWorkspace = useCallback(async () => {
@@ -1336,13 +1438,13 @@ export function App() {
     const starterFolders = createStarterFolders();
     await Promise.all(starter.map((n) => putNote(n)));
     await Promise.all(starterFolders.map((f) => putFolder(f)));
-    setNotes(starter);
-    setFolders(starterFolders);
+    updateNotes(() => starter);
+    updateFolders(() => starterFolders);
     setActivePath(starter[0].path);
     writeHashNotePath(starter[0].path);
     setSettingsOpen(false);
     flashStatus('已重置本地缓存');
-  }, [flashStatus]);
+  }, [flashStatus, updateFolders, updateNotes]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -1368,6 +1470,7 @@ export function App() {
         });
       } else if (key === 's') {
         e.preventDefault();
+        if (e.repeat) return;
         void pushNote();
       }
     };

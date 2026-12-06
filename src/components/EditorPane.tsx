@@ -335,14 +335,6 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
         bracketMatching(),
         markdown({ base: markdownLanguage, codeLanguages: languages }),
         keymap.of([
-          {
-            key: 'Mod-s',
-            preventDefault: true,
-            run: () => {
-              callbacksRef.current.onSaveRequest();
-              return true;
-            }
-          },
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,

@@ -101,6 +101,7 @@ describe('GitHub REST API client', () => {
     expect(res.sha).toBe('imgsha123');
 
     const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    expect(init.cache).toBe('no-store');
     const payload = JSON.parse(String(init.body)) as { content: string };
     expect(payload.content).toBe('iVBORw==');
   });

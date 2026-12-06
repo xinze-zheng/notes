@@ -10,6 +10,8 @@ export interface NoteRecord {
   updatedAt: number;
   /** False for remote tree entries whose body has not yet been fetched */
   remoteLoaded: boolean;
+  /** Last content verified to match the remote repository (used to avoid false conflicts) */
+  lastSyncedContent?: string;
 }
 
 export interface FolderRecord {
